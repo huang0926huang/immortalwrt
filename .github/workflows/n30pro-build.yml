@@ -1,0 +1,234 @@
+
+name: N30 Pro - ImmortalWrt 25.12.2 Build
+
+on:
+  push:
+    branches:
+      - n30pro-25.12.2
+    paths:
+      - '.github/workflows/n30pro-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      # 01 获取源码
+      - name: Checkout source
+        uses: actions/checkout@v5
+
+      # 02 释放云端编译磁盘空间
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          df -h
+
+      # 03 安装编译环境
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git \
+            libncurses-dev libssl-dev libelf-dev \
+            python3 python3-setuptools python3-pyelftools \
+            rsync unzip zlib1g-dev file wget curl \
+            swig time patch pkg-config ccache \
+            device-tree-compiler libzstd-dev
+
+      # 04 N30 Pro 硬件适配
+      - name: Apply N30 Pro hardware changes
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          # 修改设备树，保留官方 FIT 和 UBI 配置
+          p = Path(
+              "target/linux/mediatek/dts/"
+              "mt7981b-netis-nx30v2.dts"
+          )
+          s = p.read_text()
+
+          assert "netis,nx30v2" in s
+          assert "regulator-usb-vbus" not in s
+          assert s.count("&switch {") == 1
+
+          # 替换 LAN 网口定义
+          s = s[:s.index("&switch {")] + """
+          &switch {
+              ports {
+                  port@0 {
+                      reg = <0>;
+                      label = "lan1";
+                  };
+
+                  port@1 {
+                      reg = <1>;
+                      label = "lan2";
+                  };
+
+                  port@2 {
+                      reg = <2>;
+                      label = "lan3";
+                  };
+
+                  port@3 {
+                      reg = <3>;
+                      label = "lan4";
+                  };
+              };
+          };
+
+          / {
+              usb_vbus: regulator-usb-vbus {
+                  compatible = "regulator-fixed";
+                  regulator-name = "usb-vbus";
+                  regulator-min-microvolt = <5000000>;
+                  regulator-max-microvolt = <5000000>;
+                  gpios = <&pio 23 GPIO_ACTIVE_HIGH>;
+                  enable-active-high;
+                  regulator-boot-on;
+              };
+          };
+
+          &usb_phy {
+              status = "okay";
+          };
+
+          &xhci {
+              vbus-supply = <&usb_vbus>;
+              status = "okay";
+          };
+          """
+          p.write_text(s)
+
+          # 将第四个 LAN 口加入默认 LAN
+          p = Path(
+              "target/linux/mediatek/filogic/"
+              "base-files/etc/board.d/02_network"
+          )
+          s = p.read_text()
+          entry = "\tnetis,nx30v2|" + chr(92) + "\n"
+          anchor = "\tnetcore,n60|" + chr(92) + "\n"
+
+          assert s.count(entry) == 1
+          assert s.count(anchor) == 1
+
+          s = s.replace(entry, "")
+          s = s.replace(anchor, entry + anchor)
+          p.write_text(s)
+
+          print("N30 Pro hardware changes applied")
+          PY
+
+          git diff --check
+          git diff
+
+      # 05 更新软件包源
+      - name: Update feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      # 06 配置固件功能
+      - name: Configure firmware
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_mediatek=y
+          CONFIG_TARGET_mediatek_filogic=y
+          CONFIG_TARGET_mediatek_filogic_DEVICE_netis_nx30v2=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_kmod-usb-core=y
+          CONFIG_PACKAGE_kmod-usb3=y
+          CONFIG_PACKAGE_kmod-usb-net=y
+          CONFIG_PACKAGE_kmod-usb-net-rndis=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-ether=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-ncm=y
+          CONFIG_PACKAGE_kmod-usb-net-ipheth=y
+          CONFIG_PACKAGE_usbmuxd=y
+          CONFIG_PACKAGE_libimobiledevice=y
+          CONFIG_PACKAGE_libimobiledevice-utils=y
+          CONFIG_PACKAGE_usbutils=y
+          CONFIG_PACKAGE_kmod-usb-storage=y
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_ca-bundle=y
+          CONFIG_PACKAGE_curl=y
+          EOF
+
+          cp .config requested.config
+
+          make defconfig
+
+          while IFS= read -r line; do
+            if ! grep -Fxq "$line" .config; then
+              echo "::error::Missing config: $line"
+              exit 1
+            fi
+          done < requested.config
+
+          ./scripts/diffconfig.sh
+
+      # 07 保存实际编译配置
+      - name: Save build configuration
+        run: |
+          mkdir -p build-review
+          git rev-parse HEAD > build-review/source-commit.txt
+          git diff > build-review/hardware.patch
+          cp .config build-review/full.config
+          ./scripts/diffconfig.sh > build-review/build.config
+          cp feeds.conf.default build-review/
+
+      # 08 下载编译依赖
+      - name: Download dependencies
+        run: |
+          make download -j8
+
+      # 09 正式编译
+      - name: Compile firmware
+        run: |
+          df -h
+          make -j"$(nproc)" V=s
+
+      # 10 检查生成文件
+      - name: Check firmware
+        run: |
+          cd bin/targets/mediatek/filogic
+          ls -lh
+
+          find . -maxdepth 1 \
+            -name '*netis_nx30v2*sysupgrade.itb' \
+            | grep .
+
+          sha256sum *netis_nx30v2*.itb
+
+      # 11 上传系统固件
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: N30Pro-ImmortalWrt-25.12.2
+          path: |
+            bin/targets/mediatek/filogic/*netis_nx30v2*.itb
+            bin/targets/mediatek/filogic/*.manifest
+            bin/targets/mediatek/filogic/sha256sums
+            bin/targets/mediatek/filogic/*.buildinfo
+            bin/targets/mediatek/filogic/profiles.json
+          if-no-files-found: error
+
+      # 12 上传编译配置及硬件补丁
+      - name: Upload build configuration
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: N30Pro-Build-Configuration
+          path: build-review/
+          if-no-files-found: ignore
