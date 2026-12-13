@@ -1,0 +1,51 @@
+
+name: N30 Pro - Hardware Precheck
+
+on:
+  push:
+    branches:
+      - n30pro-25.12.2
+    paths:
+      - '.github/workflows/n30pro-precheck.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  precheck:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Check source version
+        run: |
+          git log -1 --oneline
+          cat include/version.mk
+
+      - name: Check device definition
+        run: |
+          sed -n '/^define Device\/netis_nx30v2$/,/^endef$/p' \
+            target/linux/mediatek/image/filogic.mk
+
+      - name: Check device tree
+        run: |
+          cat target/linux/mediatek/dts/mt7981b-netis-nx30v2.dts
+          cat target/linux/mediatek/dts/mt7981b-netis-common.dtsi
+
+      - name: Check upgrade configuration
+        run: |
+          grep -n -C 10 'netis,nx30v2' \
+            target/linux/mediatek/filogic/base-files/lib/upgrade/platform.sh
+
+      - name: Download reference patch
+        run: |
+          git clone --depth 1 \
+            https://github.com/liuyi-htu/Netcore-N30-Pro-patch-for-OpenWrt.git \
+            /tmp/n30pro-patch
+
+          git -C /tmp/n30pro-patch rev-parse HEAD
+
+          cat /tmp/n30pro-patch/patches/0001-Add-Netcore-N30-Pro-support.patch
