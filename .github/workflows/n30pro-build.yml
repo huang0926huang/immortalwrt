@@ -1,5 +1,5 @@
 
-name: N30 Pro - ImmortalWrt 25.12.2 Build
+name: N30 Pro - ImmortalWrt 25.12.2 + OpenClash Build
 
 on:
   push:
@@ -134,8 +134,27 @@ jobs:
       # 05 更新软件包源
       - name: Update feeds
         run: |
+          # 复用上次成功编译的固定 Feeds 提交，避免软件源漂移
+          cat > feeds.conf.default <<'EOF'
+          src-git packages https://github.com/immortalwrt/packages.git^84bd86384928955b568988ca0e09e2c78c75173d
+          src-git luci https://github.com/immortalwrt/luci.git^d6167ea0645cbd1327708d85f94824f42d0eb872
+          src-git routing https://github.com/openwrt/routing.git^e49d76035aafb85ddc993b59271d8c7ba56b5362
+          src-git telephony https://github.com/openwrt/telephony.git^2618106d5846a4a542fdf5809f0d3ed228ce439b
+          src-git video https://github.com/openwrt/video.git^094bf58da6682f895255a35a84349a79dab4bf95
+          EOF
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+
+          # 确认实际检出的 Feeds 与锁定版本一致
+          while read -r type feed url; do
+            expected="${url##*^}"
+            actual="$(git -C "feeds/$feed" rev-parse HEAD)"
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::Feed $feed: expected $expected, got $actual"
+              exit 1
+            fi
+            echo "$feed $actual"
+          done < feeds.conf.default
 
       # 06 配置固件功能
       - name: Configure firmware
@@ -163,6 +182,23 @@ jobs:
           CONFIG_PACKAGE_kmod-tun=y
           CONFIG_PACKAGE_ca-bundle=y
           CONFIG_PACKAGE_curl=y
+          CONFIG_USE_APK=y
+          CONFIG_SIGNED_PACKAGES=y
+          CONFIG_PACKAGE_luci-app-openclash=y
+          CONFIG_PACKAGE_kmod-inet-diag=y
+          CONFIG_PACKAGE_kmod-nf-tproxy=y
+          CONFIG_PACKAGE_kmod-nft-tproxy=y
+          CONFIG_PACKAGE_kmod-nf-socket=y
+          CONFIG_PACKAGE_kmod-nft-socket=y
+          CONFIG_PACKAGE_bash=y
+          CONFIG_PACKAGE_ip-full=y
+          CONFIG_PACKAGE_ruby=y
+          CONFIG_PACKAGE_ruby-yaml=y
+          CONFIG_PACKAGE_unzip=y
+          CONFIG_PACKAGE_luci-compat=y
+          CONFIG_PACKAGE_dnsmasq-full=y
+          CONFIG_PACKAGE_dnsmasq_full_nftset=y
+          CONFIG_PACKAGE_firewall4=y
           EOF
 
           cp .config requested.config
@@ -187,6 +223,9 @@ jobs:
           cp .config build-review/full.config
           ./scripts/diffconfig.sh > build-review/build.config
           cp feeds.conf.default build-review/
+          for feed in packages luci routing telephony video; do
+            printf '%s %s\n' "$feed" "$(git -C "feeds/$feed" rev-parse HEAD)"
+          done > build-review/feeds-commits.txt
 
       # 08 下载编译依赖
       - name: Download dependencies
@@ -205,17 +244,87 @@ jobs:
           cd bin/targets/mediatek/filogic
           ls -lh
 
-          find . -maxdepth 1 \
-            -name '*netis_nx30v2*sysupgrade.itb' \
-            | grep .
+          shopt -s nullglob
+          sysupgrade=( *netis_nx30v2*-squashfs-sysupgrade.itb )
+          initramfs=( *netis_nx30v2*-initramfs.itb )
+          manifests=( *netis_nx30v2*.manifest )
+          if [ "${#sysupgrade[@]}" -ne 1 ] || \
+             [ "${#initramfs[@]}" -ne 1 ] || \
+             [ "${#manifests[@]}" -ne 1 ]; then
+            echo "::error::Expected one sysupgrade, initramfs and manifest"
+            exit 1
+          fi
+          test -s "${sysupgrade[0]}"
+          test -s "${initramfs[0]}"
+          test -s "${manifests[0]}"
 
-          sha256sum *netis_nx30v2*.itb
+          # 实际固件内置软件包检查，而非仅检查 .config
+          for p in \
+            luci-app-openclash luci-compat bash ip-full ruby ruby-yaml unzip \
+            dnsmasq-full firewall4 curl ca-bundle \
+            kmod-inet-diag kmod-nf-tproxy kmod-nft-tproxy \
+            kmod-nf-socket kmod-nft-socket kmod-tun \
+            kmod-usb-core kmod-usb3 kmod-usb-net kmod-usb-net-ipheth \
+            kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm \
+            kmod-usb-storage usbmuxd libimobiledevice-utils usbutils
+          do
+            if ! awk -v pkg="$p" '$1 == pkg && $2 == "-" {found=1} END {exit !found}' "${manifests[0]}"; then
+              echo "::error::Missing firmware package: $p"
+              exit 1
+            fi
+            echo "[PASS] $p"
+          done
+
+          # 对比官方构建元数据中的实际文件大小、SHA256 和镜像上限
+          python3 <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          info = json.loads(Path("profiles.json").read_text())
+          profile = info["profiles"]["netis_nx30v2"]
+          print("Kernel:", info["linux_kernel"])
+          limit = profile.get("file_size_limits", {}).get("image")
+          for suffix in ("-squashfs-sysupgrade.itb", "-initramfs.itb"):
+              matches = [i for i in profile["images"] if i["name"].endswith(suffix)]
+              assert len(matches) == 1, suffix
+              meta = matches[0]
+              p = Path(meta["name"])
+              size = p.stat().st_size
+              assert size == meta["size"], p
+              assert hashlib.sha256(p.read_bytes()).hexdigest() == meta["sha256"], p
+              if suffix == "-squashfs-sysupgrade.itb" and limit:
+                  assert size <= limit, (size, limit)
+              print(f"{p.name}: {size} bytes; SHA256 OK; image limit={limit}")
+          PY
+
+          sha256sum "${sysupgrade[0]}" "${initramfs[0]}"
+
+      # 10a 检查 APK 编译产物及签名公钥
+      - name: Check APK packages and public key
+        run: |
+          for p in luci-app-openclash kmod-inet-diag kmod-nft-tproxy \
+            kmod-nf-tproxy kmod-nf-socket kmod-nft-socket kmod-tun
+          do
+            file="$(find bin/ -type f -name "$p-*.apk" -print -quit)"
+            if [ -z "$file" ]; then
+              echo "::error::Missing APK: $p"
+              exit 1
+            fi
+            echo "[PASS] $file"
+          done
+          test -s public-key.pem
+          openssl pkey -pubin -in public-key.pem -noout
+          mkdir -p build-review
+          find bin/ -type f \( -name '*.apk' -o -name 'packages.adb' \) \
+            -print0 | sort -z | xargs -0 -r sha256sum > build-review/apk-sha256sums.txt
+          test -s build-review/apk-sha256sums.txt
 
       # 11 上传系统固件
       - name: Upload firmware
         uses: actions/upload-artifact@v4
         with:
-          name: N30Pro-ImmortalWrt-25.12.2
+          name: N30Pro-ImmortalWrt-25.12.2-OpenClash
           path: |
             bin/targets/mediatek/filogic/*netis_nx30v2*.itb
             bin/targets/mediatek/filogic/*.manifest
@@ -229,6 +338,20 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: N30Pro-Build-Configuration
+          name: N30Pro-OpenClash-Build-Configuration
           path: build-review/
           if-no-files-found: ignore
+
+      # 13 上传同一次编译生成的 APK、仓库索引及公钥（不包含私钥）
+      - name: Upload APK packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: N30Pro-OpenClash-APK-Packages
+          path: |
+            bin/targets/mediatek/filogic/**/*.apk
+            bin/targets/mediatek/filogic/**/packages.adb
+            bin/packages/aarch64_cortex-a53/**/*.apk
+            bin/packages/aarch64_cortex-a53/**/packages.adb
+            public-key.pem
+          if-no-files-found: error
+          retention-days: 30
