@@ -193,6 +193,7 @@ jobs:
           CONFIG_PACKAGE_bash=y
           CONFIG_PACKAGE_ip-full=y
           CONFIG_PACKAGE_ruby=y
+          # CONFIG_RUBY_ENABLE_YJIT is not set
           CONFIG_PACKAGE_ruby-yaml=y
           CONFIG_PACKAGE_unzip=y
           CONFIG_PACKAGE_luci-compat=y
@@ -211,6 +212,14 @@ jobs:
               exit 1
             fi
           done < requested.config
+
+          # Ruby 的 YJIT 是可选优化；关闭后不应再由 Ruby 引入 Rust 工具链。
+          if grep -Eq '^CONFIG_RUBY_ENABLE_YJIT=[ym]$' .config || \
+             ! grep -Fxq '# CONFIG_RUBY_ENABLE_YJIT is not set' .config; then
+            echo "::error::Ruby YJIT must be disabled"
+            exit 1
+          fi
+          echo "[PASS] Ruby YJIT disabled"
 
           ./scripts/diffconfig.sh
 
